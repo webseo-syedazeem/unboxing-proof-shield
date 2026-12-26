@@ -3,7 +3,7 @@
  * Plugin Name:       Unboxing Proof Shield
  * Plugin URI:        https://unboxingproofshield.com
  * Description:       Stop fake empty-box and damaged-item claims. Generates a unique QR code per WooCommerce order for guided customer unboxing videos. Fully HPOS compatible.
- * Version:           1.1.1
+ * Version:           1.2.0
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            Unboxing Proof Shield
@@ -19,7 +19,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'UPS_SHIELD_VERSION', '1.1.1' );
+define( 'UPS_SHIELD_VERSION', '1.2.0' );
 define( 'UPS_SHIELD_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'UPS_SHIELD_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 

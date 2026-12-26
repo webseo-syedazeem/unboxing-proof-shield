@@ -9,9 +9,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class UPS_Shield_API {
 
+	const DEFAULT_API_URL = 'https://unboxing-proof-shield.onrender.com';
+
 	public static function get_settings() {
 		$defaults = array(
-			'api_base_url'   => 'https://unboxing-proof-shield.onrender.com',
+			'api_base_url'   => self::DEFAULT_API_URL,
 			'api_key'        => '',
 			'brand_color'    => '#0b6b53',
 			'slip_text'      => 'Scan before you open. Record your unboxing to protect your refund.',
@@ -20,16 +22,23 @@ class UPS_Shield_API {
 			'plan_tier'      => 'free',
 			'retention_days' => 7,
 		);
-		return wp_parse_args( get_option( 'ups_shield_settings', array() ), $defaults );
+		$saved = wp_parse_args( get_option( 'ups_shield_settings', array() ), $defaults );
+		if ( empty( $saved['api_base_url'] ) || false !== strpos( $saved['api_base_url'], 'localhost:3080' ) ) {
+			$saved['api_base_url'] = self::DEFAULT_API_URL;
+		}
+		return $saved;
 	}
 
-	private static function request( $method, $path, $body = null, $raw_response = false, $override_url = null, $override_key = null ) {
+	private static function request( $method, $path, $body = null, $raw_response = false, $override_url = null, $override_key = null, $timeout = 30 ) {
 		$settings = self::get_settings();
 		$base_url = untrailingslashit( esc_url_raw( $override_url ?: $settings['api_base_url'] ) );
+		if ( empty( $base_url ) ) {
+			$base_url = self::DEFAULT_API_URL;
+		}
 		$api_key  = sanitize_text_field( null !== $override_key ? $override_key : $settings['api_key'] );
 		$args     = array(
 			'method'  => $method,
-			'timeout' => 30,
+			'timeout' => absint( $timeout ) ?: 30,
 			'headers' => array(
 				'Content-Type'  => 'application/json',
 				'X-UPS-API-Key' => $api_key,
@@ -62,8 +71,11 @@ class UPS_Shield_API {
 	/**
 	 * Auto-registers this WooCommerce store on the central backend and returns its Store API Key.
 	 */
-	public static function connect_store() {
+	public static function connect_store( $override_url = null ) {
 		$domain = wp_parse_url( home_url(), PHP_URL_HOST );
+		if ( empty( $domain ) ) {
+			$domain = sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? 'localhost' ) );
+		}
 		return self::request(
 			'POST',
 			'/api/stores/connect',
@@ -72,7 +84,11 @@ class UPS_Shield_API {
 				'domain'     => $domain,
 				'platform'   => 'woocommerce',
 				'ownerEmail' => get_option( 'admin_email' ),
-			)
+			),
+			false,
+			$override_url,
+			'',
+			45
 		);
 	}
 
@@ -80,7 +96,7 @@ class UPS_Shield_API {
 	 * Verifies API key & retrieves live store/plan status from the Central Backend.
 	 */
 	public static function verify_connection() {
-		return self::request( 'GET', '/api/stores/verify' );
+		return self::request( 'GET', '/api/stores/verify', null, false, null, null, 25 );
 	}
 
 	/**

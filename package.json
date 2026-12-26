@@ -17,6 +17,7 @@
     "@aws-sdk/s3-request-presigner": "^3.1196.0",
     "cors": "^2.8.5",
     "express": "^4.21.2",
+    "mongodb": "^8.0.0",
     "pdfkit": "^0.16.0",
     "qrcode": "^1.5.4"
   },

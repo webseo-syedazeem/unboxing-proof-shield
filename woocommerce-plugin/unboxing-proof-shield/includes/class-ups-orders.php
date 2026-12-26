@@ -1,6 +1,6 @@
 <?php
 /**
- * WooCommerce HPOS-compatible Order Hooks, Columns & Metaboxes.
+ * WooCommerce HPOS-compatible Order Hooks, Columns, Sync & Metaboxes.
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -27,24 +27,153 @@ class UPS_Shield_Orders {
 		add_action( 'woocommerce_email_after_order_table', array( __CLASS__, 'add_qr_to_email' ), 10, 4 );
 	}
 
+	public static function is_hpos_enabled() {
+		return class_exists( '\Automattic\WooCommerce\Internal\DataStores\Orders\CustomOrdersTableController' )
+			&& wc_get_container()->get( \Automattic\WooCommerce\Internal\DataStores\Orders\CustomOrdersTableController::class )->custom_orders_table_usage_is_enabled();
+	}
+
+	/**
+	 * Syncs a single WC_Order to the central backend and saves its remote metadata.
+	 *
+	 * @param WC_Order $order WooCommerce order object.
+	 * @return true|WP_Error
+	 */
+	public static function sync_single_order( $order ) {
+		if ( ! $order instanceof WC_Order ) {
+			return new WP_Error( 'invalid_order', __( 'Invalid WooCommerce order.', 'unboxing-proof-shield' ) );
+		}
+		$result = UPS_Shield_API::sync_order( $order );
+		if ( is_wp_error( $result ) ) {
+			return $result;
+		}
+		if ( ! empty( $result['order_id'] ) ) {
+			$order->update_meta_data( '_ups_remote_order_id', sanitize_text_field( $result['order_id'] ) );
+		}
+		if ( ! empty( $result['token'] ) ) {
+			$order->update_meta_data( '_ups_token', sanitize_text_field( $result['token'] ) );
+		}
+		if ( ! empty( $result['upload_url'] ) ) {
+			$order->update_meta_data( '_ups_upload_url', esc_url_raw( $result['upload_url'] ) );
+		}
+		if ( ! $order->get_meta( '_ups_status' ) ) {
+			$order->update_meta_data( '_ups_status', 'No video' );
+		}
+		$order->save();
+		return true;
+	}
+
+	/**
+	 * Batch-syncs recent existing WooCommerce orders to the central backend
+	 * and pulls live video/flag statuses back to WooCommerce order meta.
+	 *
+	 * @param int $limit Maximum number of recent orders to inspect.
+	 * @return array{synced:int, skipped:int, updated:int, failed:int, error:string}
+	 */
+	public static function sync_existing_orders( $limit = 30 ) {
+		$summary = array(
+			'synced'  => 0,
+			'skipped' => 0,
+			'updated' => 0,
+			'failed'  => 0,
+			'error'   => '',
+		);
+
+		if ( ! function_exists( 'wc_get_orders' ) ) {
+			$summary['error'] = __( 'WooCommerce is not active.', 'unboxing-proof-shield' );
+			return $summary;
+		}
+
+		$wc_orders = wc_get_orders(
+			array(
+				'limit'   => absint( $limit ),
+				'orderby' => 'date',
+				'order'   => 'DESC',
+				'type'    => 'shop_order',
+			)
+		);
+
+		if ( is_array( $wc_orders ) ) {
+			foreach ( $wc_orders as $order ) {
+				if ( ! $order instanceof WC_Order ) {
+					continue;
+				}
+				if ( $order->get_meta( '_ups_remote_order_id' ) ) {
+					$summary['skipped']++;
+					continue;
+				}
+				$res = self::sync_single_order( $order );
+				if ( is_wp_error( $res ) ) {
+					$summary['failed']++;
+					if ( empty( $summary['error'] ) ) {
+						$summary['error'] = $res->get_error_message();
+					}
+				} else {
+					$summary['synced']++;
+				}
+			}
+		}
+
+		// Pull latest statuses from backend back into local WooCommerce order meta.
+		$remote = UPS_Shield_API::get_orders();
+		if ( ! is_wp_error( $remote ) && ! empty( $remote['orders'] ) && is_array( $remote['orders'] ) ) {
+			$status_map = array();
+			foreach ( $remote['orders'] as $ro ) {
+				if ( ! empty( $ro['orderNumber'] ) ) {
+					$status_map[ (string) $ro['orderNumber'] ] = $ro;
+				}
+			}
+			if ( is_array( $wc_orders ) ) {
+				foreach ( $wc_orders as $order ) {
+					if ( ! $order instanceof WC_Order ) {
+						continue;
+					}
+					$num = (string) $order->get_order_number();
+					if ( isset( $status_map[ $num ] ) ) {
+						$ro      = $status_map[ $num ];
+						$changed = false;
+						if ( ! empty( $ro['status'] ) && $order->get_meta( '_ups_status' ) !== $ro['status'] ) {
+							$order->update_meta_data( '_ups_status', sanitize_text_field( $ro['status'] ) );
+							$changed = true;
+						}
+						if ( ! empty( $ro['id'] ) && $order->get_meta( '_ups_remote_order_id' ) !== $ro['id'] ) {
+							$order->update_meta_data( '_ups_remote_order_id', sanitize_text_field( $ro['id'] ) );
+							$changed = true;
+						}
+						if ( ! empty( $ro['uploadUrl'] ) && $order->get_meta( '_ups_upload_url' ) !== $ro['uploadUrl'] ) {
+							$order->update_meta_data( '_ups_upload_url', esc_url_raw( $ro['uploadUrl'] ) );
+							$changed = true;
+						}
+						if ( $changed ) {
+							$order->save();
+							$summary['updated']++;
+						}
+					}
+				}
+			}
+		}
+
+		return $summary;
+	}
+
 	public static function handle_new_order( $order_id ) {
 		$order = wc_get_order( $order_id );
 		if ( ! $order ) {
 			return;
 		}
-		if ( $order->get_meta( '_ups_token' ) ) {
+		if ( $order->get_meta( '_ups_remote_order_id' ) ) {
 			return;
 		}
 
-		$result = UPS_Shield_API::sync_order( $order );
-		if ( ! is_wp_error( $result ) ) {
-			$order->update_meta_data( '_ups_remote_order_id', sanitize_text_field( $result['order_id'] ) );
-			$order->update_meta_data( '_ups_token', sanitize_text_field( $result['token'] ) );
-			$order->update_meta_data( '_ups_upload_url', esc_url_raw( $result['upload_url'] ) );
-			$order->update_meta_data( '_ups_status', 'No video' );
-			$order->save();
-		} else {
-			// Fallback local token so the order still displays a unique link if backend is offline.
+		$settings = UPS_Shield_API::get_settings();
+		if ( ! empty( $settings['api_key'] ) ) {
+			$result = self::sync_single_order( $order );
+			if ( true === $result ) {
+				return;
+			}
+		}
+
+		// Fallback local token so the order still displays a unique link if backend is offline.
+		if ( ! $order->get_meta( '_ups_token' ) ) {
 			$fallback_token = 'wc-' . $order->get_order_number() . '-' . wp_generate_password( 10, false, false );
 			$order->update_meta_data( '_ups_token', $fallback_token );
 			$order->update_meta_data( '_ups_status', 'No video' );
@@ -74,14 +203,11 @@ class UPS_Shield_Orders {
 		} elseif ( 'Claim flagged' === $status ) {
 			$class = 'ups-tag-f';
 		}
-		printf( '<span class="ups-tag %s">%s</span>', esc_attr( $class ), esc_html( $status ) );
+		printf( '<span class="ups-tag %s"><span class="ups-dot"></span>%s</span>', esc_attr( $class ), esc_html( $status ) );
 	}
 
 	public static function register_metabox() {
-		$screen = class_exists( '\Automattic\WooCommerce\Internal\DataStores\Orders\CustomOrdersTableController' )
-			&& wc_get_container()->get( \Automattic\WooCommerce\Internal\DataStores\Orders\CustomOrdersTableController::class )->custom_orders_table_usage_is_enabled()
-			? wc_get_page_screen_id( 'shop-order' )
-			: 'shop_order';
+		$screen = self::is_hpos_enabled() ? wc_get_page_screen_id( 'shop-order' ) : 'shop_order';
 
 		add_meta_box(
 			'ups_shield_order_box',
@@ -101,7 +227,6 @@ class UPS_Shield_Orders {
 
 		$settings   = UPS_Shield_API::get_settings();
 		$base_url   = untrailingslashit( esc_url_raw( $settings['api_base_url'] ) );
-		$status     = $order->get_meta( '_ups_status' ) ?: 'No video';
 		$upload_url = $order->get_meta( '_ups_upload_url' );
 		$remote_id  = $order->get_meta( '_ups_remote_order_id' );
 

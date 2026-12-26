@@ -22,6 +22,10 @@ const {
 } = require('./config');
 
 const {
+  initDb,
+  flushDb,
+  getDbDriver,
+  isMongoConfigured,
   getDb,
   save,
   getActiveStore,
@@ -131,6 +135,8 @@ app.get('/api/health', (req, res) => {
     ok: true,
     service: 'Unboxing Proof Shield Central Backend',
     version: '2.0.0',
+    dbDriver: getDbDriver(),
+    mongoConfigured: isMongoConfigured(),
     storageDriver: s3Ready ? 's3' : STORAGE_DRIVER,
     r2Configured: s3Ready,
     mode: 'live',
@@ -1268,16 +1274,36 @@ app.get('/', (req, res) => {
   res.sendFile(path.join(ROOT, 'public', 'site.html'));
 });
 
-// Auto-purge check on startup and every hour
-purgeExpiredVideos(deleteVideo);
-setInterval(() => purgeExpiredVideos(deleteVideo), 60 * 60 * 1000).unref();
+async function startServer() {
+  await initDb();
 
-app.listen(PORT, () => {
-  const localUrl = `http://localhost:${PORT}`;
-  console.log(`\n🛡️  Unboxing Proof Shield LIVE at ${localUrl}`);
-  console.log(`   • Public Marketing Website : ${localUrl}/`);
-  console.log(`   • Shopify Embedded App     : ${localUrl}/shopify`);
-  console.log(`   • Internal Super Admin     : ${localUrl}/admin`);
-  console.log(`   • WordPress Plugin ZIP     : ${localUrl}/downloads/unboxing-proof-shield-woocommerce.zip`);
-  console.log(`   • Health Check API         : ${localUrl}/api/health\n`);
+  // Auto-purge check on startup and every hour
+  purgeExpiredVideos(deleteVideo);
+  setInterval(() => purgeExpiredVideos(deleteVideo), 60 * 60 * 1000).unref();
+
+  const server = app.listen(PORT, () => {
+    const localUrl = `http://localhost:${PORT}`;
+    console.log(`\n🛡️  Unboxing Proof Shield LIVE at ${localUrl}`);
+    console.log(`   • Database Driver          : ${getDbDriver()}`);
+    console.log(`   • Public Marketing Website : ${localUrl}/`);
+    console.log(`   • Shopify Embedded App     : ${localUrl}/shopify`);
+    console.log(`   • Internal Super Admin     : ${localUrl}/admin`);
+    console.log(`   • WordPress Plugin ZIP     : ${localUrl}/downloads/unboxing-proof-shield-woocommerce.zip`);
+    console.log(`   • Health Check API         : ${localUrl}/api/health\n`);
+  });
+
+  const shutdown = async () => {
+    try {
+      await flushDb();
+    } finally {
+      server.close(() => process.exit(0));
+    }
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+startServer().catch(err => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
 });

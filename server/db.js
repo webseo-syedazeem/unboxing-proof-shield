@@ -73,6 +73,20 @@ function buildInitialData() {
 }
 
 let db = null;
+let mongoClient = null;
+let mongoDb = null;
+let dbDriver = 'local';
+let flushTimer = null;
+let flushInFlight = Promise.resolve();
+let dirty = false;
+
+function isMongoConfigured() {
+  return Boolean(process.env.MONGODB_URI && process.env.MONGODB_URI.trim());
+}
+
+function getDbDriver() {
+  return dbDriver;
+}
 
 function migrateIfNeeded(data) {
   if (!Array.isArray(data.users)) data.users = [];
@@ -99,29 +113,220 @@ function migrateIfNeeded(data) {
   return data;
 }
 
-function load() {
+function loadLocal() {
   if (fs.existsSync(DB_FILE)) {
     try {
-      db = migrateIfNeeded(JSON.parse(fs.readFileSync(DB_FILE, 'utf8')));
+      return migrateIfNeeded(JSON.parse(fs.readFileSync(DB_FILE, 'utf8')));
     } catch {
-      db = buildInitialData();
-      save();
+      return buildInitialData();
     }
-  } else {
-    db = buildInitialData();
-    save();
   }
-  return db;
+  return buildInitialData();
 }
 
-function save() {
+function saveLocal() {
   const tmp = DB_FILE + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf8');
   fs.renameSync(tmp, DB_FILE);
 }
 
+/**
+ * Persists the current in-memory state into MongoDB Atlas across clean collections
+ * (avoids the 16 MB single-document limit as orders and stores grow).
+ */
+async function writeSnapshotToMongo() {
+  if (!mongoDb || !db) return;
+
+  const snap = JSON.parse(JSON.stringify(db));
+
+  // 1. Metadata & session maps
+  await mongoDb.collection('meta').updateOne(
+    { _id: 'app_meta' },
+    {
+      $set: {
+        activeStoreId: snap.activeStoreId || 'store_primary',
+        users: snap.users || [],
+        uploadSessions: snap.uploadSessions || {},
+        adminSessions: snap.adminSessions || {},
+        updatedAt: new Date().toISOString()
+      }
+    },
+    { upsert: true }
+  );
+
+  // 2. Stores (upsert each by id)
+  if (Array.isArray(snap.stores) && snap.stores.length > 0) {
+    const ops = snap.stores.map(s => ({
+      replaceOne: {
+        filter: { _id: s.id },
+        replacement: { _id: s.id, ...s },
+        upsert: true
+      }
+    }));
+    await mongoDb.collection('stores').bulkWrite(ops, { ordered: false });
+  }
+
+  // 3. Orders (upsert each by id; keep separate collection for scale)
+  if (Array.isArray(snap.orders) && snap.orders.length > 0) {
+    const ops = snap.orders.map(o => ({
+      replaceOne: {
+        filter: { _id: o.id },
+        replacement: { _id: o.id, ...o },
+        upsert: true
+      }
+    }));
+    await mongoDb.collection('orders').bulkWrite(ops, { ordered: false });
+  }
+
+  // 4. Capped logs & notifications (sync exact list cleanly)
+  const syncCappedCollection = async (name, items) => {
+    const col = mongoDb.collection(name);
+    const keepIds = items.map(item => item.id).filter(Boolean);
+    if (items.length > 0) {
+      const ops = items.map(item => ({
+        replaceOne: {
+          filter: { _id: item.id },
+          replacement: { _id: item.id, ...item },
+          upsert: true
+        }
+      }));
+      await col.bulkWrite(ops, { ordered: false });
+    }
+    if (keepIds.length > 0) {
+      await col.deleteMany({ _id: { $nin: keepIds } });
+    } else {
+      await col.deleteMany({});
+    }
+  };
+
+  await Promise.all([
+    syncCappedCollection('notifications', snap.notifications || []),
+    syncCappedCollection('webhook_logs', snap.webhookLogs || []),
+    syncCappedCollection('activity_logs', snap.activityLogs || [])
+  ]);
+}
+
+function flushDb() {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  if (!mongoDb || !dirty) {
+    return flushInFlight;
+  }
+  dirty = false;
+  flushInFlight = flushInFlight
+    .then(() => writeSnapshotToMongo())
+    .catch(err => {
+      dirty = true;
+      console.error('MongoDB flush error:', err.message);
+    });
+  return flushInFlight;
+}
+
+function scheduleMongoFlush() {
+  dirty = true;
+  if (flushTimer) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    flushDb();
+  }, 150);
+  if (typeof flushTimer.unref === 'function') flushTimer.unref();
+}
+
+function stripMongoId(doc) {
+  if (!doc) return doc;
+  const { _id, ...rest } = doc;
+  return rest;
+}
+
+/**
+ * Initializes MongoDB Atlas if MONGODB_URI is configured, otherwise uses local db.json.
+ * Always safe: if MongoDB cannot connect, falls back to local db.json instead of crashing.
+ */
+async function initDb() {
+  if (!isMongoConfigured()) {
+    db = loadLocal();
+    saveLocal();
+    dbDriver = 'local';
+    return db;
+  }
+
+  try {
+    const { MongoClient } = require('mongodb');
+    const uri = process.env.MONGODB_URI.trim();
+    const dbName = (process.env.MONGODB_DB_NAME || 'unboxing_proof_shield').trim();
+
+    mongoClient = new MongoClient(uri, {
+      serverSelectionTimeoutMS: 8000,
+      maxPoolSize: 5
+    });
+    await mongoClient.connect();
+    mongoDb = mongoClient.db(dbName);
+    await mongoDb.command({ ping: 1 });
+
+    const meta = await mongoDb.collection('meta').findOne({ _id: 'app_meta' });
+    if (meta) {
+      const [stores, orders, notifications, webhookLogs, activityLogs] = await Promise.all([
+        mongoDb.collection('stores').find({}).toArray(),
+        mongoDb.collection('orders').find({}).sort({ createdAt: -1 }).toArray(),
+        mongoDb.collection('notifications').find({}).sort({ createdAt: -1 }).limit(200).toArray(),
+        mongoDb.collection('webhook_logs').find({}).sort({ createdAt: -1 }).limit(150).toArray(),
+        mongoDb.collection('activity_logs').find({}).sort({ createdAt: -1 }).limit(300).toArray()
+      ]);
+
+      db = migrateIfNeeded({
+        activeStoreId: meta.activeStoreId || 'store_primary',
+        users: Array.isArray(meta.users) ? meta.users : [],
+        stores: stores.map(stripMongoId),
+        orders: orders.map(stripMongoId),
+        notifications: notifications.map(stripMongoId),
+        webhookLogs: webhookLogs.map(stripMongoId),
+        activityLogs: activityLogs.map(stripMongoId),
+        uploadSessions: meta.uploadSessions || {},
+        adminSessions: meta.adminSessions || {}
+      });
+    } else {
+      // First run on MongoDB: seed from local db.json if it exists, else clean initial schema.
+      db = loadLocal();
+      await writeSnapshotToMongo();
+    }
+
+    dbDriver = 'mongodb';
+    console.log(`🗄️  Connected to MongoDB Atlas database "${dbName}"`);
+    return db;
+  } catch (err) {
+    console.error('MongoDB connection failed, falling back to local db.json:', err.message);
+    if (mongoClient) {
+      try {
+        await mongoClient.close();
+      } catch {
+        // Ignore close errors.
+      }
+      mongoClient = null;
+    }
+    mongoDb = null;
+    db = loadLocal();
+    saveLocal();
+    dbDriver = 'local';
+    return db;
+  }
+}
+
+function save() {
+  if (!db) db = loadLocal();
+  if (dbDriver === 'mongodb' && mongoDb) {
+    scheduleMongoFlush();
+    return;
+  }
+  saveLocal();
+}
+
 function getDb() {
-  if (!db) load();
+  if (!db) {
+    db = loadLocal();
+    saveLocal();
+  }
   return db;
 }
 
@@ -246,6 +451,10 @@ function purgeExpiredVideos(deleteVideoFn) {
 }
 
 module.exports = {
+  initDb,
+  flushDb,
+  getDbDriver,
+  isMongoConfigured,
   getDb,
   save,
   getActiveStore,
